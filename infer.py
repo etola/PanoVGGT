@@ -159,6 +159,52 @@ def _apply_masks(out: dict, mask_paths):
           f"avg valid = {100.0 * valids.mean():.1f}%")
 
 
+def forward_pass(imgs: torch.Tensor, model) -> dict:
+    """Run PanoVGGT forward on a (N, 3, 518, 1036) tensor and return a numpy dict.
+
+    The returned dict has the same keys as the demo: local_points, depth,
+    camera_poses, world_points/points, images, plus z_depth and radial_depth.
+    Mirrors the post-processing in `run()` so callers can drive batches directly.
+    """
+    device = next(model.parameters()).device
+    if imgs.device != device:
+        imgs = imgs.to(device)
+    if imgs.numel() == 0:
+        raise ValueError("forward_pass got an empty tensor.")
+
+    print(f"[PanoVGGT] Running inference on {imgs.shape[0]} panoramic frame(s) …")
+    t0 = time.time()
+    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        preds = model(imgs[None])
+    print(f"[PanoVGGT] Forward pass: {time.time() - t0:.2f}s")
+
+    preds["images"] = imgs[None].permute(0, 1, 3, 4, 2)
+    if "world_points" in preds:
+        preds["points"] = preds["world_points"]
+
+    radial = None
+    if preds.get("local_points") is not None:
+        lp = preds["local_points"]
+        radial = torch.norm(lp, dim=-1)
+        preds["z_depth"] = lp[..., 2].clone()
+    elif preds.get("depth") is not None:
+        radial = preds["depth"].clone()
+    elif "points" in preds and "camera_poses" in preds:
+        cp = preds["camera_poses"][..., :3, 3][:, :, None, None, :]
+        radial = torch.norm(preds["points"] - cp, dim=-1)
+    if radial is not None:
+        preds["radial_depth"] = radial
+        preds["depth"] = radial
+
+    out: dict = {}
+    for k, v in preds.items():
+        if isinstance(v, torch.Tensor):
+            out[k] = (v.float() if v.dtype == torch.bfloat16 else v).cpu().numpy().squeeze(0)
+        else:
+            out[k] = v
+    return out
+
+
 def _depth_gradient_keep_mask(depth: np.ndarray, rel_threshold: float) -> np.ndarray:
     """Per-frame boolean mask (True = keep). Drops pixels at depth discontinuities.
 
@@ -178,49 +224,112 @@ def _depth_gradient_keep_mask(depth: np.ndarray, rel_threshold: float) -> np.nda
     return np.stack(out_keep, axis=0)
 
 
-def _apply_filters(out: dict, output_dir: str,
+def _consensus_keep_mask(points_world: np.ndarray, camera_poses: np.ndarray,
+                          depths: np.ndarray, eps: float, min_supports: int) -> np.ndarray:
+    """Filter 6 — cross-frame depth consensus.
+
+    For each world-space point P, project into every frame j (equirectangular),
+    sample depth_j at the projected pixel, and compare to ||P - center_j||.
+    Keep P if at least `min_supports` frames agree to within relative `eps`.
+    """
+    S, H, W = depths.shape
+    N = points_world.shape[0]
+    if S < 2:
+        print(f"[filter6] consensus needs ≥2 frames; have {S}; skipping.")
+        return np.ones(N, dtype=bool)
+    if N == 0:
+        return np.zeros(0, dtype=bool)
+
+    # world → camera_j  (camera_poses is c2w; invert to get w2c)
+    w2cs = np.linalg.inv(camera_poses.astype(np.float64))  # (S, 4, 4)
+
+    pts_h = np.concatenate([points_world.astype(np.float64),
+                            np.ones((N, 1), dtype=np.float64)], axis=1)  # (N, 4)
+
+    supports = np.zeros((N, S), dtype=bool)
+    for j in range(S):
+        p_cam = (w2cs[j] @ pts_h.T).T[:, :3]  # (N, 3) in frame j
+        dist = np.linalg.norm(p_cam, axis=1)
+        good = dist > 1e-6
+
+        # Inverse of model's equirectangular convention
+        #   phi   = atan2(x, z)         ∈ (-π, π]
+        #   theta = asin(-y / dist)     ∈ [-π/2, π/2]
+        # Forward:  u = (φ/2π + 0.5)·W,   v = (-θ/π + 0.5)·H   (pixel centers, 0.5 offset)
+        phi = np.arctan2(p_cam[:, 0], p_cam[:, 2])
+        with np.errstate(invalid="ignore", divide="ignore"):
+            theta = np.arcsin(np.clip(-p_cam[:, 1] / np.maximum(dist, 1e-9), -1.0, 1.0))
+
+        u_f = (phi / (2.0 * np.pi) + 0.5) * W - 0.5
+        v_f = (-theta / np.pi + 0.5) * H - 0.5
+
+        # Nearest-neighbour sampling: wrap u, clamp v
+        u_idx = np.mod(np.rint(u_f).astype(np.int64), W)
+        v_idx = np.clip(np.rint(v_f).astype(np.int64), 0, H - 1)
+        d_samp = depths[j][v_idx, u_idx]
+
+        rel = np.abs(d_samp - dist) / np.maximum(dist, 1e-9)
+        supports[:, j] = good & np.isfinite(d_samp) & (rel < eps)
+
+    n_sup = supports.sum(axis=1)
+    return n_sup >= int(min_supports)
+
+
+def _apply_filters(out: dict, output_dir=None, *,
+                   apply_basic: bool = True,
+                   apply_consensus: bool = False,
                    max_depth=None, depth_grad=0.3,
                    outlier_neighbors=20, outlier_std=2.0,
-                   voxel_size=None) -> str:
-    """Run filters 1+2+4+5 and write ply_output/pointcloud_filtered.ply.
-    Returns the saved path or None if nothing to save."""
+                   voxel_size=None,
+                   consensus_eps=0.05, consensus_min=2):
+    """Run filters 1+2+4+5 (when apply_basic) and/or filter 6 (when apply_consensus).
+
+    Returns (pcd, saved_path):
+        pcd        : open3d.geometry.PointCloud, the filtered cloud (None on failure)
+        saved_path : path written to disk, or None if output_dir is None.
+
+    When output_dir is provided, writes <output_dir>/ply_output/pointcloud_filtered.ply.
+    """
     import open3d as o3d
 
     depth = out.get("depth")
     points = out.get("points")
     images = out.get("images")
+    camera_poses = out.get("camera_poses")
     if depth is None or points is None:
         print("[filter] missing depth or points; skipping.")
-        return None
+        return None, None
 
-    keep = np.isfinite(depth) & (depth > 0)
-    print(f"[filter] starting from {int(keep.sum()):,} valid pixels.")
+    # ── per-pixel keep mask (always start from finite depth) ─────────────
+    keep_px = np.isfinite(depth) & (depth > 0)
+    print(f"[filter] starting from {int(keep_px.sum()):,} valid pixels.")
 
-    # ── Filter 1: far-depth cap ──────────────────────────────────────────
-    if max_depth is None:
-        valid_d = depth[np.isfinite(depth) & (depth > 0)]
-        if valid_d.size == 0:
-            print("[filter] no valid depths; aborting.")
-            return None
-        max_depth = float(np.percentile(valid_d, 98))
-        print(f"[filter] auto --max-depth (p98) = {max_depth:.3f}")
-    if max_depth > 0:
-        before = int(keep.sum())
-        keep &= (depth <= max_depth)
-        print(f"[filter] depth cap ≤ {max_depth:.3f}: "
-              f"{before:,} → {int(keep.sum()):,} px")
+    if apply_basic:
+        # Filter 1: far-depth cap
+        if max_depth is None:
+            valid_d = depth[keep_px]
+            if valid_d.size == 0:
+                print("[filter] no valid depths; aborting.")
+                return None, None
+            max_depth = float(np.percentile(valid_d, 98))
+            print(f"[filter] auto --max-depth (p98) = {max_depth:.3f}")
+        if max_depth > 0:
+            before = int(keep_px.sum())
+            keep_px &= (depth <= max_depth)
+            print(f"[filter] depth cap ≤ {max_depth:.3f}: "
+                  f"{before:,} → {int(keep_px.sum()):,} px")
 
-    # ── Filter 2: depth-gradient ─────────────────────────────────────────
-    if depth_grad and depth_grad > 0:
-        before = int(keep.sum())
-        keep &= _depth_gradient_keep_mask(depth, depth_grad)
-        print(f"[filter] depth-gradient ≤ {depth_grad}: "
-              f"{before:,} → {int(keep.sum()):,} px")
+        # Filter 2: depth-gradient
+        if depth_grad and depth_grad > 0:
+            before = int(keep_px.sum())
+            keep_px &= _depth_gradient_keep_mask(depth, depth_grad)
+            print(f"[filter] depth-gradient ≤ {depth_grad}: "
+                  f"{before:,} → {int(keep_px.sum()):,} px")
 
-    # ── Flatten to point cloud ───────────────────────────────────────────
-    xyz = points[keep]
+    # ── flatten to point cloud ───────────────────────────────────────────
+    xyz = points[keep_px]
     if images is not None and images.ndim == 4 and images.shape[-1] == 3:
-        rgb = images[keep].astype(np.float32, copy=False)
+        rgb = images[keep_px].astype(np.float32, copy=False)
         if rgb.max() <= 1.0:
             rgb = rgb * 255.0
         rgb = np.clip(rgb, 0, 255).astype(np.uint8)
@@ -229,38 +338,62 @@ def _apply_filters(out: dict, output_dir: str,
     finite = np.isfinite(xyz).all(axis=1)
     xyz, rgb = xyz[finite], rgb[finite]
     if len(xyz) == 0:
-        print("[filter] empty after filters 1+2; aborting.")
-        return None
+        print("[filter] empty after pixel-level filters; aborting.")
+        return None, None
 
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(xyz.astype(np.float64))
     pcd.colors = o3d.utility.Vector3dVector(rgb.astype(np.float64) / 255.0)
-    print(f"[filter] after filters 1+2: {len(pcd.points):,} points")
+    print(f"[filter] base cloud: {len(pcd.points):,} points")
 
-    # ── Filter 5: voxel downsample (do BEFORE outlier removal for speed) ─
-    if voxel_size is None:
-        pts = np.asarray(pcd.points)
-        lo, hi = np.percentile(pts, 5, axis=0), np.percentile(pts, 95, axis=0)
-        scene = float(np.linalg.norm(hi - lo))
-        voxel_size = max(scene / 1000.0, 1e-4)
-        print(f"[filter] auto --voxel-size = {voxel_size:.5f} "
-              f"(scene scale {scene:.3f})")
-    if voxel_size > 0:
-        pcd = pcd.voxel_down_sample(voxel_size)
-        print(f"[filter] after voxel {voxel_size:.5f}: {len(pcd.points):,} points")
+    if apply_basic:
+        # Filter 5: voxel downsample (BEFORE outlier removal for speed)
+        if voxel_size is None:
+            pts = np.asarray(pcd.points)
+            lo, hi = np.percentile(pts, 5, axis=0), np.percentile(pts, 95, axis=0)
+            scene = float(np.linalg.norm(hi - lo))
+            voxel_size = max(scene / 1000.0, 1e-4)
+            print(f"[filter] auto --voxel-size = {voxel_size:.5f} "
+                  f"(scene scale {scene:.3f})")
+        if voxel_size > 0:
+            pcd = pcd.voxel_down_sample(voxel_size)
+            print(f"[filter] after voxel {voxel_size:.5f}: {len(pcd.points):,} points")
 
-    # ── Filter 4: statistical outlier removal ────────────────────────────
-    if outlier_std > 0 and outlier_neighbors > 0:
-        pcd, _ = pcd.remove_statistical_outlier(
-            nb_neighbors=int(outlier_neighbors), std_ratio=float(outlier_std))
-        print(f"[filter] after outlier removal "
-              f"(k={outlier_neighbors}, σ={outlier_std}): {len(pcd.points):,} points")
+        # Filter 4: statistical outlier removal
+        if outlier_std > 0 and outlier_neighbors > 0:
+            pcd, _ = pcd.remove_statistical_outlier(
+                nb_neighbors=int(outlier_neighbors), std_ratio=float(outlier_std))
+            print(f"[filter] after outlier removal "
+                  f"(k={outlier_neighbors}, σ={outlier_std}): {len(pcd.points):,} points")
 
-    out_path = os.path.join(output_dir, "ply_output", "pointcloud_filtered.ply")
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
-    o3d.io.write_point_cloud(out_path, pcd)
-    print(f"[filter] saved → {out_path}")
-    return out_path
+    # ── Filter 6: cross-frame consensus ──────────────────────────────────
+    if apply_consensus:
+        if camera_poses is None:
+            print("[filter6] consensus needs camera_poses; skipping.")
+        else:
+            pts_arr = np.asarray(pcd.points)
+            cols_arr = np.asarray(pcd.colors)
+            t0 = time.time()
+            keep = _consensus_keep_mask(
+                pts_arr, camera_poses, depth,
+                eps=float(consensus_eps),
+                min_supports=int(consensus_min),
+            )
+            kept = int(keep.sum())
+            new_pcd = o3d.geometry.PointCloud()
+            new_pcd.points = o3d.utility.Vector3dVector(pts_arr[keep])
+            new_pcd.colors = o3d.utility.Vector3dVector(cols_arr[keep])
+            pcd = new_pcd
+            print(f"[filter6] consensus (eps={consensus_eps}, min={consensus_min}): "
+                  f"{len(pts_arr):,} → {kept:,} points  ({time.time()-t0:.1f}s)")
+
+    saved_path = None
+    if output_dir is not None:
+        saved_path = os.path.join(output_dir, "ply_output", "pointcloud_filtered.ply")
+        os.makedirs(os.path.dirname(saved_path), exist_ok=True)
+        o3d.io.write_point_cloud(saved_path, pcd)
+        print(f"[filter] saved → {saved_path}")
+    return pcd, saved_path
 
 
 def _load_pano_tensor(img_dir: str, names: list) -> torch.Tensor:
@@ -287,7 +420,8 @@ def run(input_path, output_dir, model, start=0, num_frames=0, interval=1,
         mask_dir=None, depth_colormap="turbo", use_log_scale=True,
         save_ply=True, save_glb=False, camera_scale=0.05,
         filter_enabled=False, max_depth=None, depth_grad=0.3,
-        outlier_neighbors=20, outlier_std=2.0, voxel_size=None):
+        outlier_neighbors=20, outlier_std=2.0, voxel_size=None,
+        filter_consensus=False, consensus_eps=0.05, consensus_min=2):
     device = next(model.parameters()).device
     os.makedirs(output_dir, exist_ok=True)
 
@@ -324,36 +458,7 @@ def run(input_path, output_dir, model, start=0, num_frames=0, interval=1,
     if imgs.numel() == 0:
         raise ValueError(f"No frames to process after slicing.")
 
-    print(f"[PanoVGGT] Running inference on {len(names)} panoramic frame(s) …")
-    t0 = time.time()
-    with torch.no_grad(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        preds = model(imgs[None])
-    print(f"[PanoVGGT] Forward pass: {time.time() - t0:.2f}s")
-
-    preds["images"] = imgs[None].permute(0, 1, 3, 4, 2)
-    if "world_points" in preds:
-        preds["points"] = preds["world_points"]
-
-    radial = None
-    if preds.get("local_points") is not None:
-        lp = preds["local_points"]
-        radial = torch.norm(lp, dim=-1)
-        preds["z_depth"] = lp[..., 2].clone()
-    elif preds.get("depth") is not None:
-        radial = preds["depth"].clone()
-    elif "points" in preds and "camera_poses" in preds:
-        cp = preds["camera_poses"][..., :3, 3][:, :, None, None, :]
-        radial = torch.norm(preds["points"] - cp, dim=-1)
-    if radial is not None:
-        preds["radial_depth"] = radial
-        preds["depth"] = radial
-
-    out: dict = {}
-    for k, v in preds.items():
-        if isinstance(v, torch.Tensor):
-            out[k] = (v.float() if v.dtype == torch.bfloat16 else v).cpu().numpy().squeeze(0)
-        else:
-            out[k] = v
+    out = forward_pass(imgs, model)
 
     mask_paths = _resolve_masks(mask_dir, names)
     _apply_masks(out, mask_paths)
@@ -387,14 +492,18 @@ def run(input_path, output_dir, model, start=0, num_frames=0, interval=1,
             out["camera_poses"], os.path.join(output_dir, "colmap_format"), names)
         print(f"[PanoVGGT] Saved point cloud + cameras   → {ply_dir}")
 
-        if filter_enabled:
+        if filter_enabled or filter_consensus:
             _apply_filters(
                 out, output_dir,
+                apply_basic=filter_enabled,
+                apply_consensus=filter_consensus,
                 max_depth=max_depth,
                 depth_grad=depth_grad,
                 outlier_neighbors=outlier_neighbors,
                 outlier_std=outlier_std,
                 voxel_size=voxel_size,
+                consensus_eps=consensus_eps,
+                consensus_min=consensus_min,
             )
 
     if save_glb and "points" in out and "camera_poses" in out:
@@ -463,6 +572,16 @@ def parse_args():
     p.add_argument("--voxel-size", type=float, default=None,
                    help="Filter 5: voxel-downsample size in scene units. "
                         "Default: auto (scene_scale / 1000). Set 0 to disable.")
+    p.add_argument("--filter-consensus", dest="filter_consensus",
+                   action="store_true",
+                   help="Filter 6: cross-frame depth-consensus filter. Independent "
+                        "of --filter; combine for the full 1+2+4+5+6 pipeline.")
+    p.add_argument("--consensus-eps", type=float, default=0.05,
+                   help="Filter 6: relative depth tolerance for cross-frame agreement "
+                        "(default 0.05 = 5%%).")
+    p.add_argument("--consensus-min", type=int, default=2,
+                   help="Filter 6: minimum number of frames whose predicted depth "
+                        "must agree with the point's distance (default 2).")
     return p.parse_args()
 
 
@@ -498,6 +617,9 @@ def main():
         outlier_neighbors=args.outlier_neighbors,
         outlier_std=args.outlier_std,
         voxel_size=args.voxel_size,
+        filter_consensus=args.filter_consensus,
+        consensus_eps=args.consensus_eps,
+        consensus_min=args.consensus_min,
     )
     print("=" * 62)
     print(f"  Done. Results in: {args.output}")
