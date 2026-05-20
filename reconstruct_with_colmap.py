@@ -137,7 +137,195 @@ def build_c2w_from_world_to_cam(R: np.ndarray, t: np.ndarray) -> np.ndarray:
 
 
 # =========================================================================
-#  2.  PLY helpers
+#  2.  SfM-correspondence registration (the new primary path)
+# =========================================================================
+
+def equirect_unproject(u: np.ndarray, v: np.ndarray, depth: np.ndarray,
+                        W: int, H: int) -> np.ndarray:
+    """Inverse of the model's equirect projection. (u, v) → (φ, θ) → unit ray
+    in camera frame; multiplied by depth → 3D point in camera-local coords."""
+    u = np.asarray(u, dtype=np.float64)
+    v = np.asarray(v, dtype=np.float64)
+    depth = np.asarray(depth, dtype=np.float64)
+    phi = (u / W - 0.5) * 2.0 * np.pi
+    theta = -(v / H - 0.5) * np.pi
+    dx = np.cos(theta) * np.sin(phi)
+    dy = -np.sin(theta)
+    dz = np.cos(theta) * np.cos(phi)
+    return np.stack([dx, dy, dz], axis=-1) * depth[..., None]
+
+
+def collect_frame_correspondences(out: dict, frame_idx: int, fid: int, ci,
+                                    W: int, H: int,
+                                    valid_mask_2d=None,
+                                    dmin: float = 0.1,
+                                    dmax: float = 50.0):
+    """Build (src_local, dst_colmap) correspondences for one frame.
+
+    src_local : (M, 3) in PanoVGGT batch-local world frame
+    dst_colmap: (M, 3) the SfM tie-points in COLMAP world frame
+    """
+    from colmap_interface import DepthProjection  # noqa: PLC0415
+
+    # NOTE: despite the variable name `world_pts`, colmap_interface's
+    # spherical_frame_depth_samples returns points in the RIG's camera frame
+    # (computed as `points_xyz @ R.T + t`). We invert that back to world frame
+    # below using the rig's world→cam (R, t).
+    uvd, cam_pts = ci.get_frame_depth_samples(fid, DepthProjection.EQUIRECTANGULAR, W, H)
+    if len(uvd) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 3))
+
+    u = uvd[:, 0]
+    v = uvd[:, 1]
+
+    # Nearest-neighbour pixel indices (drop samples that round outside bounds)
+    u_idx = np.round(u).astype(np.int64)
+    v_idx = np.round(v).astype(np.int64)
+    keep = (u_idx >= 0) & (u_idx < W) & (v_idx >= 0) & (v_idx < H)
+    u_idx = np.clip(u_idx, 0, W - 1)
+    v_idx = np.clip(v_idx, 0, H - 1)
+
+    # Drop samples landing on masked pixels
+    if valid_mask_2d is not None:
+        keep &= valid_mask_2d[v_idx, u_idx]
+
+    # Sample predicted radial depth at the pixel
+    depth_map = out["depth"][frame_idx]
+    d_pred = depth_map[v_idx, u_idx].astype(np.float64)
+    keep &= np.isfinite(d_pred)
+    keep &= (d_pred >= dmin) & (d_pred <= dmax)
+
+    if not keep.any():
+        return np.zeros((0, 3)), np.zeros((0, 3))
+
+    u = u[keep]
+    v = v[keep]
+    d_pred = d_pred[keep]
+    cam_pts = np.asarray(cam_pts)[keep].astype(np.float64)
+
+    # Invert cam→world for the rig: points_in_cam = world_xyz @ R.T + t
+    # => world_xyz = (points_in_cam - t) @ R
+    frame_info = ci.get_frame_info(fid)
+    R_w2c = np.asarray(frame_info["R"], dtype=np.float64)
+    t_w2c = np.asarray(frame_info["t"], dtype=np.float64).reshape(3)
+    dst_world = (cam_pts - t_w2c) @ R_w2c
+
+    # Unproject (u, v, d_pred) into camera-local 3D, then transform to
+    # PanoVGGT batch-local world using the predicted c2w pose.
+    p_cam = equirect_unproject(u, v, d_pred, W, H)
+    c2w = np.asarray(out["camera_poses"][frame_idx], dtype=np.float64)
+    src_local = (c2w[:3, :3] @ p_cam.T).T + c2w[:3, 3]
+    return src_local, dst_world
+
+
+def collect_batch_correspondences(out: dict, frame_ids: List[int], ci,
+                                    valid_masks=None,
+                                    dmin: float = 0.1,
+                                    dmax: float = 50.0):
+    """Concatenate per-frame correspondences across the batch.
+
+    Returns (src, dst, per_frame_counts).
+    Frames with zero contributing samples are kept in per_frame_counts as 0.
+    """
+    H, W = out["depth"].shape[-2:]
+    src_parts: List[np.ndarray] = []
+    dst_parts: List[np.ndarray] = []
+    counts: List[int] = []
+    for s, fid in enumerate(frame_ids):
+        mask_2d = valid_masks[s] if valid_masks is not None else None
+        src_s, dst_s = collect_frame_correspondences(
+            out, s, fid, ci, W, H, valid_mask_2d=mask_2d, dmin=dmin, dmax=dmax)
+        src_parts.append(src_s)
+        dst_parts.append(dst_s)
+        counts.append(len(src_s))
+    if sum(counts) == 0:
+        return np.zeros((0, 3)), np.zeros((0, 3)), counts
+    src = np.concatenate(src_parts, axis=0)
+    dst = np.concatenate(dst_parts, axis=0)
+    return src, dst, counts
+
+
+def ransac_umeyama_sim3(src: np.ndarray, dst: np.ndarray, *,
+                         eps_rel: float = 0.05,
+                         max_iters: int = 2000,
+                         min_inliers: int = 50,
+                         early_exit_ratio: float = 0.95,
+                         seed: int = 0) -> Optional[dict]:
+    """RANSAC-wrapped Umeyama for 3D ↔ 3D Sim(3) registration.
+
+    Inlier test: ‖dst - (s R src + t)‖ / scene_radius < eps_rel,
+    where scene_radius = median ‖dst_i - centroid(dst)‖.
+
+    Returns None if no model with ≥ min_inliers inliers was found.
+    """
+    src = np.asarray(src, dtype=np.float64)
+    dst = np.asarray(dst, dtype=np.float64)
+    N = src.shape[0]
+    if N < 3 or N != dst.shape[0]:
+        return None
+
+    centroid_dst = dst.mean(axis=0)
+    scene_radius = float(np.median(np.linalg.norm(dst - centroid_dst, axis=1)))
+    if not np.isfinite(scene_radius) or scene_radius < 1e-9:
+        scene_radius = 1.0
+    threshold = eps_rel * scene_radius
+
+    rng = np.random.default_rng(seed)
+    best_inliers: Optional[np.ndarray] = None
+    best_count = 0
+    n_iters = 0
+    for it in range(int(max_iters)):
+        n_iters = it + 1
+        try:
+            idx = rng.choice(N, size=3, replace=False)
+            s, R, t, _, _ = umeyama_sim3(src[idx], dst[idx])
+        except (ValueError, np.linalg.LinAlgError):
+            continue
+        if not np.isfinite(s) or s <= 0:
+            continue
+        proj = (s * (R @ src.T)).T + t
+        residuals = np.linalg.norm(dst - proj, axis=1)
+        inliers = residuals < threshold
+        n_in = int(inliers.sum())
+        if n_in > best_count:
+            best_count = n_in
+            best_inliers = inliers
+            if n_in / N >= early_exit_ratio:
+                break
+
+    if best_inliers is None or best_count < int(min_inliers):
+        return None
+
+    # Refit on all inliers
+    s, R, t, _, _ = umeyama_sim3(src[best_inliers], dst[best_inliers])
+    if not np.isfinite(s) or s <= 0:
+        return None
+    proj = (s * (R @ src.T)).T + t
+    residuals = np.linalg.norm(dst - proj, axis=1)
+    inliers = residuals < threshold
+    n_in = int(inliers.sum())
+    if n_in < int(min_inliers):
+        return None
+    rmse = float(np.sqrt(np.mean(residuals[inliers] ** 2)))
+
+    return {
+        "scale": float(s),
+        "R": R,
+        "t": t,
+        "inliers": inliers,
+        "residuals": residuals,
+        "num_inliers": n_in,
+        "inlier_ratio": float(n_in / N),
+        "rmse": rmse,
+        "scene_radius": scene_radius,
+        "threshold": float(threshold),
+        "n_iters": int(n_iters),
+        "n_total": int(N),
+    }
+
+
+# =========================================================================
+#  3.  PLY helpers
 # =========================================================================
 
 def write_trajectory_ply(centers: np.ndarray, colors: np.ndarray, out_path: str) -> None:
@@ -279,6 +467,100 @@ def _load_panoramas_as_tensor(paths: List[Path]) -> torch.Tensor:
 #  5.  Per-batch processing
 # =========================================================================
 
+def _register_sim3_pose(pred_poses: np.ndarray, colmap_c2w_list: List[np.ndarray],
+                          args) -> dict:
+    """v1 path: Umeyama on N predicted vs N COLMAP camera centers."""
+    pred_centers = np.asarray(pred_poses)[:, :3, 3]
+    colmap_centers = np.stack([p[:3, 3] for p in colmap_c2w_list], axis=0)
+    N = len(pred_centers)
+    if N < 3:
+        return {"ok": False,
+                "reason": f"need ≥3 frames for pose Umeyama, got {N}",
+                "diagnostics": {}}
+    s, R, t, rmse, residuals = umeyama_sim3(pred_centers, colmap_centers, with_scale=True)
+    median_dist = float(np.median(np.linalg.norm(colmap_centers - colmap_centers.mean(0), axis=1)))
+    rel_rmse = rmse / max(median_dist, 1e-9)
+    print(f"[sim3/pose] s={s:.4f}  RMSE={rmse:.4f}  (rel={rel_rmse*100:.1f}% of median camera spread)")
+    print(f"[sim3/pose] per-frame residuals: min={residuals.min():.4f}  "
+          f"median={np.median(residuals):.4f}  max={residuals.max():.4f}")
+    if s <= 0:
+        return {"ok": False, "reason": f"non-positive scale {s}",
+                "diagnostics": {"residuals": residuals.tolist()}}
+    if rel_rmse > args.sim3_rmse_max:
+        return {"ok": False,
+                "reason": f"RMSE/median > {args.sim3_rmse_max} (got {rel_rmse:.3f})",
+                "diagnostics": {"residuals": residuals.tolist()}}
+    return {
+        "ok": True, "method": "pose",
+        "scale": float(s), "R": R, "t": t,
+        "rmse": rmse, "rel_rmse": rel_rmse,
+        "n_correspondences": N, "n_inliers": N, "inlier_ratio": 1.0,
+        "diagnostics": {
+            "median_camera_spread": median_dist,
+            "residuals": residuals.tolist(),
+        },
+    }
+
+
+def _register_sim3_sfm(out: dict, frame_ids: List[int], ci,
+                        valid_masks: Optional[np.ndarray], args) -> dict:
+    """v2 path: batch-joint Sim(3) over SfM↔depth correspondences with RANSAC."""
+    src, dst, per_frame_counts = collect_batch_correspondences(
+        out, frame_ids, ci, valid_masks=valid_masks,
+        dmin=args.sim3_dmin, dmax=args.sim3_dmax)
+    n_total = int(len(src))
+    print(f"[sim3/sfm] correspondences: total={n_total}  per-frame={per_frame_counts}")
+    if n_total < args.sim3_min_correspondences:
+        return {
+            "ok": False,
+            "reason": f"too few correspondences ({n_total} < {args.sim3_min_correspondences})",
+            "diagnostics": {"per_frame_counts": per_frame_counts, "n_total": n_total},
+        }
+    res = ransac_umeyama_sim3(
+        src, dst,
+        eps_rel=float(args.sim3_inlier_eps),
+        max_iters=int(args.sim3_max_iters),
+        min_inliers=int(args.sim3_min_inliers),
+    )
+    if res is None:
+        return {
+            "ok": False,
+            "reason": f"RANSAC failed: no model with ≥{args.sim3_min_inliers} inliers",
+            "diagnostics": {"per_frame_counts": per_frame_counts, "n_total": n_total},
+        }
+    if res["inlier_ratio"] < args.sim3_min_inlier_ratio:
+        return {
+            "ok": False,
+            "reason": (f"inlier ratio {res['inlier_ratio']:.3f} < "
+                       f"{args.sim3_min_inlier_ratio}"),
+            "diagnostics": {
+                "per_frame_counts": per_frame_counts,
+                "n_total": n_total,
+                "num_inliers": res["num_inliers"],
+                "inlier_ratio": res["inlier_ratio"],
+            },
+        }
+    s, R, t = res["scale"], res["R"], res["t"]
+    rel_rmse = res["rmse"] / max(res["scene_radius"], 1e-9)
+    print(f"[sim3/sfm] s={s:.4f}  inliers={res['num_inliers']}/{n_total} "
+          f"({res['inlier_ratio']*100:.1f}%)  RMSE={res['rmse']:.4f}  "
+          f"iters={res['n_iters']}  threshold={res['threshold']:.4f}")
+    return {
+        "ok": True, "method": "sfm",
+        "scale": float(s), "R": R, "t": t,
+        "rmse": res["rmse"], "rel_rmse": rel_rmse,
+        "n_correspondences": n_total, "n_inliers": res["num_inliers"],
+        "inlier_ratio": res["inlier_ratio"],
+        "diagnostics": {
+            "per_frame_counts": per_frame_counts,
+            "scene_radius": res["scene_radius"],
+            "threshold": res["threshold"],
+            "n_iters": res["n_iters"],
+            "n_total": n_total,
+        },
+    }
+
+
 def process_batch(batch_idx: int, frame_ids: List[int], ci,
                   model, args, output_root: str) -> dict:
     """Run inference + filter + Sim(3) registration for one batch.
@@ -352,7 +634,7 @@ def process_batch(batch_idx: int, frame_ids: List[int], ci,
             "frame_ids": list(frame_ids),
         }
 
-    # ── 5.5 Sim(3) from camera centers ───────────────────────────────────
+    # ── 5.5 Sim(3) registration (sfm or pose) ────────────────────────────
     pred_poses = out.get("camera_poses")
     if pred_poses is None:
         return {
@@ -360,52 +642,45 @@ def process_batch(batch_idx: int, frame_ids: List[int], ci,
             "reason": "model returned no camera_poses",
             "frame_ids": list(frame_ids),
         }
-    pred_centers = np.asarray(pred_poses)[:, :3, 3]   # (N, 3) in PanoVGGT local frame
-    colmap_centers = np.stack([p[:3, 3] for p in colmap_c2w_list], axis=0)  # (N, 3)
+    colmap_centers = np.stack([p[:3, 3] for p in colmap_c2w_list], axis=0)
 
-    if len(frame_ids) < 3:
+    if args.registration == "sfm":
+        reg = _register_sim3_sfm(out, frame_ids, ci, valids, args)
+    else:
+        reg = _register_sim3_pose(pred_poses, colmap_c2w_list, args)
+
+    if not reg["ok"]:
         return {
             "batch_idx": batch_idx, "status": "skipped",
-            "reason": f"need ≥3 frames for Umeyama, got {len(frame_ids)}",
+            "reason": f"Sim3 [{args.registration}] failed: {reg['reason']}",
             "frame_ids": list(frame_ids),
+            "registration_diagnostics": reg.get("diagnostics", {}),
         }
 
-    s, R, t, rmse, residuals = umeyama_sim3(pred_centers, colmap_centers, with_scale=True)
-    median_colmap_dist = float(np.median(np.linalg.norm(colmap_centers - colmap_centers.mean(0), axis=1)))
-    rel_rmse = rmse / max(median_colmap_dist, 1e-9)
-    print(f"[sim3] s={s:.4f}  RMSE={rmse:.4f}  (rel={rel_rmse*100:.1f}% of median camera spread)")
-    print(f"[sim3] per-frame residuals: min={residuals.min():.4f}  median={np.median(residuals):.4f}  max={residuals.max():.4f}")
-
-    suspicious = []
-    if s <= 0:
-        suspicious.append(f"non-positive scale {s}")
-    if rel_rmse > args.sim3_rmse_max:
-        suspicious.append(f"RMSE/median > {args.sim3_rmse_max} (got {rel_rmse:.3f})")
-    if suspicious:
-        return {
-            "batch_idx": batch_idx, "status": "skipped",
-            "reason": "Sim3 sanity check failed: " + "; ".join(suspicious),
-            "frame_ids": list(frame_ids),
-            "sim3": {"scale": float(s), "R": R.tolist(), "t": t.tolist(),
-                     "rmse": rmse, "rel_rmse": rel_rmse,
-                     "residuals": residuals.tolist()},
-        }
+    s, R, t = reg["scale"], reg["R"], reg["t"]
+    rmse, rel_rmse = reg["rmse"], reg["rel_rmse"]
 
     # Save sim3 + registration diagnostics
     with open(os.path.join(batch_dir, "sim3.json"), "w") as fh:
         json.dump({
+            "method": reg["method"],
             "scale": float(s), "R": R.tolist(), "t": t.tolist(),
             "rmse": rmse, "rel_rmse": rel_rmse,
             "n_frames": len(frame_ids),
+            "n_correspondences": reg["n_correspondences"],
+            "n_inliers": reg["n_inliers"],
+            "inlier_ratio": reg["inlier_ratio"],
         }, fh, indent=2)
     with open(os.path.join(batch_dir, "registration.json"), "w") as fh:
         json.dump({
+            "method": reg["method"],
             "frame_ids": list(map(int, frame_ids)),
             "keyframe_names": keyframe_names,
-            "predicted_centers_local": pred_centers.tolist(),
             "colmap_centers": colmap_centers.tolist(),
-            "residuals": residuals.tolist(),
-        }, fh, indent=2)
+            "predicted_centers_local": np.asarray(pred_poses)[:, :3, 3].tolist(),
+            "diagnostics": reg.get("diagnostics", {}),
+        }, fh, indent=2,
+            default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
 
     # ── 5.6 Apply Sim(3) ──────────────────────────────────────────────────
     pts_local = np.asarray(pcd_local.points)
@@ -429,8 +704,14 @@ def process_batch(batch_idx: int, frame_ids: List[int], ci,
         "status": "ok",
         "frame_ids": list(map(int, frame_ids)),
         "keyframe_names": keyframe_names,
-        "sim3": {"scale": float(s), "R": R.tolist(), "t": t.tolist(),
-                 "rmse": rmse, "rel_rmse": rel_rmse},
+        "sim3": {
+            "method": reg["method"],
+            "scale": float(s), "R": R.tolist(), "t": t.tolist(),
+            "rmse": rmse, "rel_rmse": rel_rmse,
+            "n_correspondences": reg["n_correspondences"],
+            "n_inliers": reg["n_inliers"],
+            "inlier_ratio": reg["inlier_ratio"],
+        },
         "n_points_local": int(len(pts_local)),
         "n_points_colmap": int(len(pcd_colmap.points)),
         "predicted_poses_colmap": [p.tolist() for p in transformed_poses],
@@ -554,10 +835,36 @@ def parse_args():
     p.add_argument("--consensus-eps", type=float, default=0.05)
     p.add_argument("--consensus-min", type=int, default=2)
 
-    # Sim(3) sanity threshold
+    # Registration method
+    p.add_argument("--registration", choices=["sfm", "pose"], default="sfm",
+                   help="sfm (default) = batch-joint Sim(3) over SfM/depth "
+                        "3D-3D correspondences with RANSAC. "
+                        "pose = Umeyama on predicted vs COLMAP camera centers.")
+
+    # Sim(3) sanity / RANSAC parameters
     p.add_argument("--sim3-rmse-max", type=float, default=0.2,
-                   help="Max ratio of Umeyama RMSE to median COLMAP camera "
-                        "spread before the batch is rejected (default 0.2 = 20%%).")
+                   help="(pose path) Max ratio of Umeyama RMSE to median COLMAP "
+                        "camera spread before the batch is rejected (default 0.2).")
+    p.add_argument("--sim3-inlier-eps", type=float, default=0.05,
+                   help="(sfm path) Inlier threshold as a fraction of scene_radius "
+                        "(default 0.05 = 5%%).")
+    p.add_argument("--sim3-max-iters", type=int, default=2000,
+                   help="(sfm path) RANSAC iterations (default 2000).")
+    p.add_argument("--sim3-min-correspondences", type=int, default=100,
+                   help="(sfm path) Minimum total correspondences in the batch "
+                        "before attempting RANSAC (default 100).")
+    p.add_argument("--sim3-min-inliers", type=int, default=50,
+                   help="(sfm path) Minimum RANSAC inliers to accept the fit "
+                        "(default 50).")
+    p.add_argument("--sim3-min-inlier-ratio", type=float, default=0.2,
+                   help="(sfm path) Minimum inlier ratio to accept the fit "
+                        "(default 0.2 = 20%%).")
+    p.add_argument("--sim3-dmin", type=float, default=0.1,
+                   help="(sfm path) Min predicted radial depth to include a "
+                        "correspondence (default 0.1).")
+    p.add_argument("--sim3-dmax", type=float, default=50.0,
+                   help="(sfm path) Max predicted radial depth to include a "
+                        "correspondence (default 50.0).")
 
     # Merge
     p.add_argument("--merge-voxel-size", type=float, default=0.0,
@@ -620,6 +927,7 @@ def main():
     t_all = time.time()
     batch_results = []
     for idx, fids in enumerate(batches):
+        t_batch = time.time()
         try:
             r = process_batch(idx, fids, ci, model, args, output_root)
         except Exception as e:
@@ -628,10 +936,19 @@ def main():
             print(f"[batch {idx:04d}] ERROR: {e}")
             import traceback
             traceback.print_exc()
+        r["elapsed_s"] = round(time.time() - t_batch, 3)
+        print(f"[batch {idx:04d}] {r.get('status','?')}  elapsed={r['elapsed_s']:.2f}s")
         batch_results.append(r)
 
     elapsed = time.time() - t_all
-    print(f"\n[batch] processed {len(batches)} batch(es) in {elapsed:.1f}s.")
+    timings = [r["elapsed_s"] for r in batch_results if "elapsed_s" in r]
+    if timings:
+        ts = np.asarray(timings)
+        print(f"\n[batch] processed {len(batches)} batch(es) in {elapsed:.1f}s "
+              f"(per-batch: min={ts.min():.2f}s  mean={ts.mean():.2f}s  "
+              f"max={ts.max():.2f}s).")
+    else:
+        print(f"\n[batch] processed {len(batches)} batch(es) in {elapsed:.1f}s.")
     n_ok = sum(1 for r in batch_results if r.get("status") == "ok")
     n_skip = sum(1 for r in batch_results if r.get("status") == "skipped")
     n_err = sum(1 for r in batch_results if r.get("status") == "error")
