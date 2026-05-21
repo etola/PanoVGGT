@@ -284,11 +284,18 @@ def _apply_filters(out: dict, output_dir=None, *,
                    consensus_eps=0.05, consensus_min=2):
     """Run filters 1+2+4+5 (when apply_basic) and/or filter 6 (when apply_consensus).
 
-    Returns (pcd, saved_path):
+    Returns (pcd, saved_path, keep_px):
         pcd        : open3d.geometry.PointCloud, the filtered cloud (None on failure)
         saved_path : path written to disk, or None if output_dir is None.
+        keep_px    : (S, H, W) bool — per-pixel keep mask reflecting filters 1+2+6
+                     (None on failure). Filters 4 and 5 are point-cloud-level and
+                     do NOT contribute to this mask. Filter 5 (voxel) has no
+                     per-pixel equivalent; filter 4 (outlier) is excluded because
+                     after voxel-downsample, points no longer map 1:1 to pixels.
 
     When output_dir is provided, writes <output_dir>/ply_output/pointcloud_filtered.ply.
+    Filter 6 now runs at per-pixel resolution (before flatten), so its mask flows
+    into both keep_px and pointcloud_filtered.ply.
     """
     import open3d as o3d
 
@@ -298,7 +305,7 @@ def _apply_filters(out: dict, output_dir=None, *,
     camera_poses = out.get("camera_poses")
     if depth is None or points is None:
         print("[filter] missing depth or points; skipping.")
-        return None, None
+        return None, None, None
 
     # ── per-pixel keep mask (always start from finite depth) ─────────────
     keep_px = np.isfinite(depth) & (depth > 0)
@@ -310,7 +317,7 @@ def _apply_filters(out: dict, output_dir=None, *,
             valid_d = depth[keep_px]
             if valid_d.size == 0:
                 print("[filter] no valid depths; aborting.")
-                return None, None
+                return None, None, None
             max_depth = float(np.percentile(valid_d, 98))
             print(f"[filter] auto --max-depth (p98) = {max_depth:.3f}")
         if max_depth > 0:
@@ -326,6 +333,24 @@ def _apply_filters(out: dict, output_dir=None, *,
             print(f"[filter] depth-gradient ≤ {depth_grad}: "
                   f"{before:,} → {int(keep_px.sum()):,} px")
 
+    # ── Filter 6: per-pixel cross-frame consensus (before flatten) ───────
+    if apply_consensus:
+        if camera_poses is None:
+            print("[filter6] consensus needs camera_poses; skipping.")
+        else:
+            S_, H_, W_ = depth.shape
+            t0 = time.time()
+            pts_flat = points.reshape(-1, 3)
+            consensus_keep = _consensus_keep_mask(
+                pts_flat, camera_poses, depth,
+                eps=float(consensus_eps),
+                min_supports=int(consensus_min),
+            ).reshape(S_, H_, W_)
+            before = int(keep_px.sum())
+            keep_px &= consensus_keep
+            print(f"[filter6] per-pixel consensus (eps={consensus_eps}, min={consensus_min}): "
+                  f"{before:,} → {int(keep_px.sum()):,} px  ({time.time()-t0:.1f}s)")
+
     # ── flatten to point cloud ───────────────────────────────────────────
     xyz = points[keep_px]
     if images is not None and images.ndim == 4 and images.shape[-1] == 3:
@@ -339,7 +364,7 @@ def _apply_filters(out: dict, output_dir=None, *,
     xyz, rgb = xyz[finite], rgb[finite]
     if len(xyz) == 0:
         print("[filter] empty after pixel-level filters; aborting.")
-        return None, None
+        return None, None, keep_px
 
     pcd = o3d.geometry.PointCloud()
     pcd.points = o3d.utility.Vector3dVector(xyz.astype(np.float64))
@@ -366,34 +391,13 @@ def _apply_filters(out: dict, output_dir=None, *,
             print(f"[filter] after outlier removal "
                   f"(k={outlier_neighbors}, σ={outlier_std}): {len(pcd.points):,} points")
 
-    # ── Filter 6: cross-frame consensus ──────────────────────────────────
-    if apply_consensus:
-        if camera_poses is None:
-            print("[filter6] consensus needs camera_poses; skipping.")
-        else:
-            pts_arr = np.asarray(pcd.points)
-            cols_arr = np.asarray(pcd.colors)
-            t0 = time.time()
-            keep = _consensus_keep_mask(
-                pts_arr, camera_poses, depth,
-                eps=float(consensus_eps),
-                min_supports=int(consensus_min),
-            )
-            kept = int(keep.sum())
-            new_pcd = o3d.geometry.PointCloud()
-            new_pcd.points = o3d.utility.Vector3dVector(pts_arr[keep])
-            new_pcd.colors = o3d.utility.Vector3dVector(cols_arr[keep])
-            pcd = new_pcd
-            print(f"[filter6] consensus (eps={consensus_eps}, min={consensus_min}): "
-                  f"{len(pts_arr):,} → {kept:,} points  ({time.time()-t0:.1f}s)")
-
     saved_path = None
     if output_dir is not None:
         saved_path = os.path.join(output_dir, "ply_output", "pointcloud_filtered.ply")
         os.makedirs(os.path.dirname(saved_path), exist_ok=True)
         o3d.io.write_point_cloud(saved_path, pcd)
         print(f"[filter] saved → {saved_path}")
-    return pcd, saved_path
+    return pcd, saved_path, keep_px
 
 
 def _load_pano_tensor(img_dir: str, names: list) -> torch.Tensor:

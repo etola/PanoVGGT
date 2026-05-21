@@ -21,7 +21,7 @@ Example:
     --panorama-folder keyframes \\
     --image-folder images_cubemap \\
     --output outputs/colmap_run1 \\
-    --batch-size 6 \\
+    --batch-size 20 \\
     --filter --filter-consensus
 """
 import argparse
@@ -612,7 +612,10 @@ def process_batch(batch_idx: int, frame_ids: List[int], ci,
     _apply_mask_array(out, valids)
 
     # ── 5.4 Filters ──────────────────────────────────────────────────────
-    pcd_local, _ = _apply_filters(
+    # _apply_filters now also returns keep_px (S, H, W) — per-pixel mask
+    # combining filters 1, 2, 6. We use it to mask the dmap before saving so
+    # the dmap stays consistent with pointcloud_filtered.ply.
+    pcd_local, _, keep_px = _apply_filters(
         out, output_dir=batch_dir,
         apply_basic=args.filter_enabled,
         apply_consensus=args.filter_consensus,
@@ -682,6 +685,29 @@ def process_batch(batch_idx: int, frame_ids: List[int], ci,
         }, fh, indent=2,
             default=lambda o: o.tolist() if hasattr(o, "tolist") else str(o))
 
+    # ── 5.5.5 Save transformed (COLMAP-scaled) radial depth maps ─────────
+    # Only s matters for radial depth: ‖sR(P-C)‖ = s · ‖P-C‖.
+    dmaps_dir = os.path.join(output_root, "dmaps")
+    os.makedirs(dmaps_dir, exist_ok=True)
+    dmap_paths: List[str] = []
+    depth_arr = out.get("depth")
+    if depth_arr is not None:
+        for s_idx, name in enumerate(keyframe_names):
+            d_local = depth_arr[s_idx]                # (H, W) float, NaN at masked px
+            d_colmap = (float(s) * d_local).astype(np.float32, copy=False)
+            # Apply per-pixel keep_px (filters 1+2+6) so the dmap matches the
+            # filtered cloud — pixels excluded from pointcloud_filtered.ply
+            # should be 0 in the dmap too.
+            if keep_px is not None:
+                d_colmap = np.where(keep_px[s_idx], d_colmap, 0.0).astype(np.float32)
+            # codebase convention: invalid pixels = 0 (not NaN). fuse_depthmaps and
+            # register_to_colmap test validity with `dmap > 0`.
+            d_colmap = np.where(np.isfinite(d_colmap), d_colmap, 0.0).astype(np.float32)
+            p = os.path.join(dmaps_dir, f"{name}.npy")
+            np.save(p, d_colmap)
+            dmap_paths.append(p)
+        print(f"[batch] saved {len(dmap_paths)} transformed depth map(s) → {dmaps_dir}/")
+
     # ── 5.6 Apply Sim(3) ──────────────────────────────────────────────────
     pts_local = np.asarray(pcd_local.points)
     cols = np.asarray(pcd_local.colors)
@@ -717,6 +743,7 @@ def process_batch(batch_idx: int, frame_ids: List[int], ci,
         "predicted_poses_colmap": [p.tolist() for p in transformed_poses],
         "colmap_centers": colmap_centers.tolist(),
         "transformed_pred_centers": [p[:3, 3].tolist() for p in transformed_poses],
+        "dmap_paths": dmap_paths,
         "batch_dir": batch_dir,
     }
 
